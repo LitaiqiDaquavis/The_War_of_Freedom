@@ -6,7 +6,7 @@ Inspired by *War the Knights*, but no textures or maps were copied.
 - [x] Melee wepons, bow , shield and armor
 - [x] Throwing knife and fire arrow
 - [x] Kick and prone
-- [ ] Terrain and more maps
+- [x] Terrain and more maps
 - [x] The Knights' AI
 - [ ] Points
 - [ ] Story plot
