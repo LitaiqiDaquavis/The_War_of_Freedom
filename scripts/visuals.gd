@@ -1,10 +1,14 @@
 extends RefCounted
 
 const ARM_LENGTHS := Vector2(0.3, 0.31)
+const HEAD_YAW_LIMIT: float = 170.0 * PI / 180.0
 const BOW_BODY_LATERAL_PULL: float = 0.27
 const BOW_BODY_DEPTH: float = 1.42
 const BOW_RELEASE_TIME: float = 0.1
 const BOW_STRING_TIME: float = 0.15
+const ARROW_TIP := Vector3(0, 0, -0.62)
+const ARROW_TAIL := Vector3(0, 0, 0.22)
+const ARROW_RELEASE_BLEND: float = 0.065
 
 # Original, low-poly geometry shared by both camera views.
 static func material(color: Color, metal: float = 0.0) -> StandardMaterial3D:
@@ -40,6 +44,7 @@ static func rod(parent: Node3D, from: Vector3, to: Vector3, radius: float, mat: 
 
 static func weapon(kind: String) -> Node3D:
 	var root := Node3D.new()
+	root.set_meta("weapon_kind", kind)
 	var steel := material(Color("c2cbd1"), 0.4)
 	var wood := material(Color("624734"))
 	var leather := material(Color("2f2823"))
@@ -48,7 +53,7 @@ static func weapon(kind: String) -> Node3D:
 		"fists":
 			root.add_child(gauntlet())
 		"dagger", "longsword":
-			var length: float = 0.42 if kind == "dagger" else 0.98
+			var length: float = 0.52 if kind == "dagger" else 0.98
 			rod(root, Vector3(0, 0, 0.12), Vector3(0, 0, -0.13), 0.035, leather)
 			round_shape(root, Vector3(0.055, 0.055, 0.055), Vector3(0, 0, 0.14), steel)
 			box(root, Vector3(0.28, 0.045, 0.05), Vector3(0, 0, -0.13), steel)
@@ -85,13 +90,21 @@ static func weapon(kind: String) -> Node3D:
 			root.add_child(draw_hand)
 			pose_bow(root, 0, true)
 		"arrow":
-			rod(root, Vector3(0, 0, 0.22), Vector3(0, 0, -0.5), 0.009, wood)
-			rod(root, Vector3(0, 0, -0.5), Vector3(0, 0, -0.62), 0.025, steel, true)
+			rod(root, ARROW_TAIL, Vector3(0, 0, -0.5), 0.009, wood)
+			rod(root, Vector3(0, 0, -0.5), ARROW_TIP, 0.025, steel, true)
 			box(root, Vector3(0.08, 0.006, 0.12), Vector3(0, 0, 0.15), leather)
 		"throwing_knife":
 			# A short metal point: no arrow shaft or fletching.
 			rod(root, Vector3(0, 0, 0.035), Vector3(0, 0, -0.205), 0.045, steel, true)
 	return root
+
+static func arrow_flight_pose(tip: Vector3, forward: Vector3, nocked_basis: Basis, flight_time: float) -> Transform3D:
+	var up: Vector3 = Vector3.UP if absf(forward.y) < 0.9999 else Vector3.RIGHT
+	var aim: Basis = Basis.looking_at(forward, up)
+	var weight: float = smoothstep(0, ARROW_RELEASE_BLEND, flight_time)
+	# Keep the view rig's original scale and orientation at the moment of release.
+	var pose := Basis(nocked_basis.x.lerp(aim.x, weight), nocked_basis.y.lerp(aim.y, weight), nocked_basis.z.lerp(aim.z, weight))
+	return Transform3D(pose, tip - pose * ARROW_TIP)
 
 static func pose_rod(segment: Node3D, from: Vector3, to: Vector3) -> void:
 	segment.position = (from + to) * 0.5
@@ -113,7 +126,8 @@ static func pose_bow(bow: Node3D, draw: float, arrow_visible: bool, nock_progres
 	pose_rod(bow.get_node("String1"), lower, nock)
 	var arrow: Node3D = bow.get_node("NockedArrow")
 	arrow.visible = arrow_visible
-	var direction: Vector3 = -nock.normalized()
+	# The arrow clears the bow hand while its tail stays on the string.
+	var direction: Vector3 = (Vector3.UP * 0.10 - nock).normalized()
 	arrow.quaternion = Quaternion(Vector3.FORWARD, direction)
 	arrow.position = nock + direction * 0.22 + Vector3(0.1, -0.25, 0.2) * (1 - nock_progress)
 	bow.get_node("DrawHand").position = nock + Vector3(0.1, 0.025, 0.06)
@@ -151,7 +165,13 @@ static func pose_bow_stance(model: Node3D, stance: float, aim_pitch: float, foot
 	right_leg.get_node("Knee").rotation.x = lerpf(right_leg.get_node("Knee").rotation.x, 0.04, footing)
 	model.position.y -= 0.026 * footing
 
-static func pose_body_bow(bow: Node3D, stance: float, aim_pitch: float, draw: float, arrow_visible: bool, nock_progress: float, arm_swing: float, use_draw_hand: bool = true) -> void:
+static func aim_head(model: Node3D, direction: Vector3) -> void:
+	var upper: Node3D = model.get_node("Upper")
+	var helmet: Node3D = upper.get_node("Helmet")
+	var local: Vector3 = upper.global_basis.inverse() * direction.normalized()
+	helmet.rotation = Vector3(atan2(local.y, Vector2(local.x, local.z).length()), clampf(atan2(-local.x, -local.z), -HEAD_YAW_LIMIT, HEAD_YAW_LIMIT), 0)
+
+static func pose_body_bow(bow: Node3D, stance: float, aim_pitch: float, draw: float, arrow_visible: bool, nock_progress: float, arm_swing: float, use_draw_hand: bool = true, quiver: Node3D = null) -> void:
 	# One hand carries the lowered bow. The other only moves to the string on raising it.
 	var left_arm: Node3D = bow.get_parent().get_parent()
 	var upper: Node3D = left_arm.get_parent()
@@ -178,9 +198,15 @@ static func pose_body_bow(bow: Node3D, stance: float, aim_pitch: float, draw: fl
 	var string_hand: Vector3 = upper.to_local(bow.to_global(fingers))
 	var free_hand := Vector3(0.31, -0.08 + absf(arm_swing) * 0.04, -0.10 + arm_swing * 0.16)
 	var draw_grip: Vector3 = (upper_inverse * free_hand).lerp(string_hand, stance)
+	var reach: float = 0
+	if is_instance_valid(quiver):
+		reach = quiver.draw_reach(nock_progress)
+		draw_grip = draw_grip.lerp(upper.to_local(quiver.to_global(quiver.LIP + Vector3(0.045, 0.08, 0.02))), reach)
 	var draw_elbow: Vector3 = Vector3(0.12, -1.0, 0.65).lerp(Vector3(0.82, 0.43, 1.0), clampf(draw, 0, 1) * stance)
 	var draw_wrist: Vector3 = Vector3.ZERO.lerp(wrist.lerp(Vector3(0, 1.15, -0.18), draw), stance)
 	pose_arm(right_arm, draw_grip, draw_wrist, 1.0, ARM_LENGTHS, upper_inverse * draw_elbow)
+	if is_instance_valid(quiver):
+		quiver.pose_draw_pickup(bow, right_arm.get_node("Hand").to_global(Vector3.ZERO), reach, nock_progress)
 
 static func gauntlet() -> Node3D:
 	var root := Node3D.new()
@@ -189,7 +215,7 @@ static func gauntlet() -> Node3D:
 	round_shape(root, Vector3(0.075, 0.06, 0.11), Vector3(0, 0, -0.035), leather)
 	shell(root, Vector3(0.135, 0.045, 0.16), Vector3(0, 0.05, -0.035), steel)
 	for index in range(3):
-		shell(root, Vector3(0.035, 0.035, 0.065), Vector3((index - 1) * 0.04, 0.04, -0.12), steel)
+		shell(root, Vector3(0.035, 0.035, 0.065), Vector3((index - 1) * 0.04, 0.04, -0.12), steel).set_meta("small_armor_detail", true)
 	return root
 
 static func view_forearm(parent: Node3D, from: Vector3, to: Vector3) -> Node3D:
@@ -223,11 +249,7 @@ static func pose_arm(arm: Node3D, target: Vector3, wrist: Vector3, side: float, 
 	var distance: float = clampf(reach.length(), 0.08, (lengths.x + lengths.y) * reach_fraction)
 	var axis: Vector3 = reach.normalized()
 	var pole: Vector3 = Vector3(side * 0.8, -0.2, 0.65) if pole_hint == Vector3.ZERO else pole_hint
-	var bend: Vector3 = (pole - axis * pole.dot(axis)).normalized()
-	var upper_length: float = lengths.x
-	var lower_length: float = lengths.y
-	var along: float = (upper_length * upper_length - lower_length * lower_length + distance * distance) / (2 * distance)
-	var elbow: Vector3 = axis * along + bend * sqrt(maxf(0, upper_length * upper_length - along * along))
+	var elbow: Vector3 = arm_elbow(axis, distance, lengths, pole)
 	var hand: Vector3 = axis * distance
 	var sleeve: Node3D = arm.get_node("Sleeve")
 	sleeve.position = elbow * 0.5
@@ -245,6 +267,43 @@ static func pose_arm(arm: Node3D, target: Vector3, wrist: Vector3, side: float, 
 	arm.get_node("Palm").rotation = wrist
 	arm.get_node("Hand").position = hand
 	arm.get_node("Hand").rotation = wrist
+
+static func pose_shield_arm(arm: Node3D, target: Vector3, wrist: Vector3, raised: float) -> void:
+	var pole: Vector3 = Vector3(-0.12, -1, 0.65).lerp(Vector3(-1, 0.35, 0.15), raised)
+	pose_arm(arm, target, wrist, -1, ARM_LENGTHS, pole)
+
+static func pose_support_arm(arm: Node3D, target: Vector3, wrist: Vector3) -> void:
+	var lengths: Vector2 = ARM_LENGTHS * maxf(1.0, arm.position.distance_to(target) / (0.99 * (ARM_LENGTHS.x + ARM_LENGTHS.y)))
+	pose_arm(arm, target, wrist, -1, lengths, Vector3(-0.7, -1, 0.10), 1.0, 0.99)
+
+static func arm_elbow(axis: Vector3, distance: float, lengths: Vector2, pole: Vector3) -> Vector3:
+	var bend: Vector3 = (pole - axis * pole.dot(axis)).normalized()
+	var along: float = (lengths.x * lengths.x - lengths.y * lengths.y + distance * distance) / (2 * distance)
+	return axis * along + bend * sqrt(maxf(0, lengths.x * lengths.x - along * along))
+
+static func pose_kick_leg(leg: Node3D, motion: Vector3, first_person: bool = false) -> void:
+	var lifted_hip: float = 0.70 if first_person else 0.95
+	var extended_hip: float = 2.15 if first_person else 1.65
+	leg.rotation.x = lerpf(lifted_hip * motion.x, extended_hip, motion.y) * motion.z
+	leg.get_node("Knee").rotation.x = lerpf(-1.50 * motion.x, -0.15, motion.y) * motion.z
+
+static func pose_ladder_lift(model: Node3D, lift: float) -> void:
+	var upper: Node3D = model.get_node("Upper")
+	for side: float in [-1.0, 1.0]:
+		var arm: Node3D = upper.get_node("RightArm" if side > 0 else "LeftArm")
+		pose_weapon_arm(arm, Vector3(side * 0.36, lerpf(-0.25, 0.54, lift), -0.49), Vector3(0.30, 0, side * 0.20), side)
+		arm.get_node("Hand").hide()
+
+static func pose_climb(model: Node3D, phase: float) -> void:
+	var upper: Node3D = model.get_node("Upper")
+	for side: float in [-1.0, 1.0]:
+		var leg: Node3D = model.get_node("RightLeg" if side > 0 else "LeftLeg")
+		var arm: Node3D = upper.get_node("RightArm" if side > 0 else "LeftArm")
+		var step: float = sin(phase) * side
+		leg.rotation.x = 0.35 + step * 0.30
+		leg.get_node("Knee").rotation.x = -0.45 - maxf(0, step) * 0.30
+		pose_weapon_arm(arm, Vector3(side * 0.35, 0.53 - step * 0.24, -0.46), Vector3.ZERO, side)
+		arm.get_node("Hand").hide()
 
 static func round_shape(parent: Node3D, radii: Vector3, position: Vector3, mat: Material) -> MeshInstance3D:
 	var mesh := SphereMesh.new()
@@ -343,6 +402,17 @@ static func blade(parent: Node3D, length: float, mat: Material) -> void:
 		face(surface, d, c, Vector3(0, 0, -length - 0.2), outside)
 	finish_mesh(parent, surface, Vector3.ZERO, mat)
 
+static func set_humanoid_detail(model: Node3D, distant: bool) -> void:
+	# Retain a coarse four-piece silhouette in the directional shadow pass.
+	for mesh: GeometryInstance3D in model.find_children("*", "GeometryInstance3D", true, false):
+		var silhouette: bool = mesh.name in [&"Breastplate", &"HelmetShell", &"GreaveLeft", &"GreaveRight"]
+		mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF if distant and not silhouette else GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+		if mesh.has_meta("small_armor_detail"):
+			mesh.visible = not distant
+	var quiver: Node3D = model.get_node_or_null("Upper/Quiver")
+	if is_instance_valid(quiver):
+		quiver.set_distant_detail(distant)
+
 static func humanoid(color: Color) -> Node3D:
 	var root := Node3D.new()
 	var cloth := material(color)
@@ -365,7 +435,7 @@ static func humanoid(color: Color) -> Node3D:
 		shell(knee, Vector3(0.23, 0.16, 0.4), Vector3(0, -0.35, -0.07), leather, 0.95, 0.72)
 		var greave := shell(knee, Vector3(0.23, 0.34, 0.25), Vector3(0, -0.15, 0), leather, 0.85, 1.0)
 		greave.name = "Greave" + ("Right" if side > 0 else "Left")
-		shell(knee, Vector3(0.235, 0.16, 0.12), Vector3(0, 0.01, -0.09), steel)
+		shell(knee, Vector3(0.235, 0.16, 0.12), Vector3(0, 0.01, -0.09), steel).set_meta("small_armor_detail", true)
 	var upper := Node3D.new()
 	upper.name = "Upper"
 	upper.position.y = 0.9
@@ -374,14 +444,14 @@ static func humanoid(color: Color) -> Node3D:
 	var breastplate := shell(upper, Vector3(0.59, 0.55, 0.39), Vector3(0, 0.32, 0), steel, 0.72, 0.85)
 	breastplate.name = "Breastplate"
 	shell(upper, Vector3(0.58, 0.075, 0.375), Vector3(0, 0.025, 0), leather, 0.95, 0.95)
-	box(upper, Vector3(0.085, 0.065, 0.025), Vector3(0, 0.025, -0.2), trim)
+	box(upper, Vector3(0.085, 0.065, 0.025), Vector3(0, 0.025, -0.2), trim).set_meta("small_armor_detail", true)
 	capsule(upper, 0.085, 0.17, Vector3(0, 0.65, 0), dark).name = "Neck"
 	var helmet := Node3D.new()
 	helmet.name = "Helmet"
 	helmet.position = Vector3(0, 0.84, 0)
 	upper.add_child(helmet)
-	shell(helmet, Vector3(0.36, 0.43, 0.35), Vector3.ZERO, steel, 0.82, 0.72)
-	box(helmet, Vector3(0.255, 0.026, 0.012), Vector3(0, 0.02, -0.179), dark)
+	shell(helmet, Vector3(0.36, 0.43, 0.35), Vector3.ZERO, steel, 0.82, 0.72).name = "HelmetShell"
+	box(helmet, Vector3(0.255, 0.026, 0.012), Vector3(0, 0.02, -0.179), dark).set_meta("small_armor_detail", true)
 	var collar := TorusMesh.new()
 	collar.inner_radius = 0.085
 	collar.outer_radius = 0.18
@@ -406,7 +476,9 @@ static func humanoid(color: Color) -> Node3D:
 		var shoulder := shell(arm, Vector3(0.31, 0.19, 0.34), Vector3(0, 0.01, 0), steel, 0.9, 0.58)
 		shoulder.name = "Pauldron"
 		shell(arm, Vector3(0.21, 0.22, 0.22), Vector3(0, -0.29, 0), steel, 0.8, 1.0).name = "Bracer"
-		round_shape(arm, Vector3.ONE * 0.075, Vector3(0, -0.21, 0), leather).name = "Elbow"
+		var elbow: MeshInstance3D = round_shape(arm, Vector3.ONE * 0.075, Vector3(0, -0.21, 0), leather)
+		elbow.name = "Elbow"
+		elbow.set_meta("small_armor_detail", true)
 		var glove: Node3D = gauntlet()
 		glove.name = "Palm"
 		glove.position = Vector3(0, -0.42, -0.04)

@@ -1,7 +1,11 @@
 extends RefCounted
 
 const MAX_HEALTH: int = 100
+const KICK_REACH: float = 2.05
+const MACE_STAGGER: float = 0.58
+const ARROW_CAPACITY: int = 42
 const MELEE: int = 40
+const CRITICAL_MELEE: int = 60
 const KICK: int = 20
 const SHIELD: int = 20
 
@@ -49,8 +53,8 @@ static func can_shoot(tree: SceneTree, shooter: Node) -> bool:
 
 # One annular-sector strike per victim during an active window. Terrain-only rays
 # let the blade sweep past front-row bodies without passing through walls.
-static func uses_aoe(kind: String, heavy: bool = false) -> bool:
-	return kind in ["dagger", "longsword"] or (kind == "fists" and heavy)
+static func uses_aoe(kind: String, heavy: bool = false, reverse_grip: bool = false) -> bool:
+	return kind == "longsword" or (kind == "dagger" and not reverse_grip) or (kind == "fists" and heavy)
 
 static func in_sector(origin: Vector3, forward: Vector3, point: Vector3, reach: float) -> bool:
 	var offset: Vector3 = point - origin
@@ -69,6 +73,29 @@ static func sweep(attacker: Node3D, origin: Vector3, forward: Vector3, reach: fl
 			continue
 		struck[actor.get_instance_id()] = true
 		if actor.take_melee_hit(point, (point - origin).normalized(), damage, critical, attacker):
+			count += 1
+	return count
+
+# Check the full thrust before the next frame moves any target out of the line.
+static func pierce(attacker: Node3D, origin: Vector3, direction: Vector3, reach: float, damage: float, critical: bool, struck: Dictionary) -> int:
+	var exclusions: Array[RID] = [attacker.get_rid()]
+	var contacts: Array[Dictionary] = []
+	var space := attacker.get_world_3d().direct_space_state
+	var query := PhysicsRayQueryParameters3D.create(origin, origin + direction * reach, 3)
+	query.hit_from_inside = true
+	while true:
+		query.exclude = exclusions
+		var hit: Dictionary = space.intersect_ray(query)
+		if hit.is_empty() or not hit.collider.has_method("take_melee_hit"):
+			break
+		exclusions.append(hit.rid)
+		if alive(hit.collider) and not struck.has(hit.collider.get_instance_id()):
+			struck[hit.collider.get_instance_id()] = true
+			contacts.append(hit)
+	var count: int = 0
+	var source: Dictionary = damage_source(attacker, "spear")
+	for hit: Dictionary in contacts:
+		if alive(hit.collider) and hit.collider.take_melee_hit(hit.position, direction, damage, critical, attacker, source):
 			count += 1
 	return count
 

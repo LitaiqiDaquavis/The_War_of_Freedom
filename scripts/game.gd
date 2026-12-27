@@ -5,7 +5,7 @@ const ACTIONS: Dictionary = {
 	"move_left": "Move left", "move_right": "Move right",
 	"jump": "Jump", "sprint": "Sprint (hold)", "toggle_view": "Switch camera",
 	"main_slot": "Main hand only", "off_slot": "Use off hand",
-	"throw_knife": "Throw knife", "kick": "Kick", "flip_dagger": "Pick up / flip dagger",
+	"throw_knife": "Throw knife", "kick": "Kick", "flip_dagger": "Pick up / use ladder / flip dagger",
 	"throw_item": "Throw held item", "prone": "Toggle prone"
 }
 const DEFAULT_KEYS: Dictionary = {
@@ -15,6 +15,11 @@ const DEFAULT_KEYS: Dictionary = {
 	"throw_knife": KEY_Q, "kick": KEY_F, "flip_dagger": KEY_E,
 	"throw_item": KEY_G, "prone": KEY_Z
 }
+const WIN_SCORE: int = 500
+const DEFAULT_DETAIL_DISTANCE: float = 20.0
+const DETAIL_DISTANCE_MIN: float = 10.0
+const DETAIL_DISTANCE_MAX: float = 50.0
+const DETAIL_REFRESH_INTERVAL: float = 0.10
 const MAIN_WEAPONS: Dictionary = {"fists": "Fists", "dagger": "Dagger", "longsword": "Longsword", "spear": "Spear", "mace": "Mace"}
 const OFF_WEAPONS: Dictionary = {"bow": "Bow", "shield": "Shield"}
 const HealthRing = preload("res://scripts/health_ring.gd")
@@ -30,12 +35,19 @@ var damage_indicator: Control
 
 const Soldier = preload("res://scripts/soldier.gd")
 const Battlefield = preload("res://scripts/battlefield.gd")
+const Castle = preload("res://scripts/castle.gd")
+const MAPS: Dictionary = {
+	"grassland": ["Grassland", "An open field between two camps."],
+	"castle": ["Castle", "A summit fortress above the red camp, with an uphill siege route."],
+}
 const Dummy = preload("res://scripts/dummy.gd")
 const LoadoutMenu = preload("res://scripts/loadout_menu.gd")
 
 var settings_path: String = "user://settings.cfg"
 var vsync_enabled: bool = true
 var render_distance: float = 100.0
+var detail_distance: float = DEFAULT_DETAIL_DISTANCE
+var detail_refresh_remaining: float = 0.0
 var shadow_quality: int = 1
 var pending_action: String = ""
 var game_started: bool = false
@@ -46,7 +58,6 @@ var menu_center: CenterContainer
 var loadout_menu: MarginContainer
 var binding_buttons: Dictionary = {}
 var notice: Label
-var distance_value: Label
 var play_button: Button
 var main_hand: String = "longsword"
 var off_hand: String = "shield"
@@ -55,18 +66,22 @@ var hit_total: int = 0
 var match_number: int = 0
 var battle_mode: bool = true
 var battlefield: Node3D
+var selected_map: String = "grassland"
+var active_map: String = ""
 var soldiers: Array[Node] = []
 var respawn_timers: Dictionary = {}
 var battle_deaths: int = 0
 var battle_respawns: int = 0
 var team_scores := [0, 0]
 var score_label: Label
+var arrow_count: Label
 var training_mode: bool = false
 var round_generation: int = 0
 var enemy_respawn_generation: int = -1
 var enemy_respawn_remaining: float = -1
 var death_real_remaining: float = 0
 var respawn_click_ready: bool = false
+var respawn_prompt: Label
 
 @onready var player: CharacterBody3D = $Player
 @onready var hud: CanvasLayer = $HUD
@@ -82,9 +97,7 @@ func _ready() -> void:
 	player.death_started.connect(_on_death_started)
 	player.fell_out_of_bounds.connect(_place_player)
 	if battle_mode and not training_mode:
-		battlefield = Battlefield.new()
-		add_child(battlefield)
-		battlefield.build()
+		_load_battlefield(selected_map)
 		_build_scoreboard()
 		for team: int in range(2):
 			for index: int in range(19 if team == 0 else 20):
@@ -96,8 +109,9 @@ func _ready() -> void:
 				soldier.has_shield = soldier.role == "melee" and index % 2 == 0
 				soldier.name = "TrainingEnemy" if team == 1 and index == 0 else "Soldier_%d_%d" % [team, index]
 				soldier.transform = battlefield.get_spawn_transform(team, soldier.slot)
+				soldier.navigation_map = battlefield if active_map == "castle" else null
 				add_child(soldier)
-				soldier.spawn_transform = battlefield.get_spawn_transform(team, soldier.slot)
+				soldier.spawn_transform = soldier.transform
 				soldier.transform = soldier.spawn_transform
 				soldiers.append(soldier)
 				soldier.defeated_started.connect(_on_soldier_defeated.bind(soldier))
@@ -130,6 +144,8 @@ func _ready() -> void:
 	kill_feed = KillFeed.new()
 	kill_feed.name = "KillFeed"
 	kill_feed_layer.add_child(kill_feed)
+	_build_respawn_prompt()
+	_build_arrow_count()
 	_build_shell()
 	show_main_menu()
 
@@ -150,10 +166,14 @@ func _load_settings() -> void:
 	var config := ConfigFile.new()
 	config.load(settings_path)
 	vsync_enabled = bool(config.get_value("graphics", "vsync", true))
-	render_distance = clampf(float(config.get_value("graphics", "distance", 100.0)), 50.0, 300.0)
+	render_distance = clampf(float(config.get_value("graphics", "distance", 100.0)), 50.0, 100.0)
 	shadow_quality = clampi(int(config.get_value("graphics", "shadows", 1)), 0, 2)
+	detail_distance = clampf(float(config.get_value("graphics", "detail_distance", DEFAULT_DETAIL_DISTANCE)), DETAIL_DISTANCE_MIN, DETAIL_DISTANCE_MAX)
 	main_hand = str(config.get_value("loadout", "main", "longsword"))
 	off_hand = str(config.get_value("loadout", "off", "shield"))
+	var saved_map: String = str(config.get_value("match", "map", selected_map))
+	if MAPS.has(saved_map):
+		selected_map = saved_map
 	if not MAIN_WEAPONS.has(main_hand):
 		main_hand = "longsword"
 	if not OFF_WEAPONS.has(off_hand):
@@ -167,8 +187,10 @@ func save_settings() -> void:
 	config.set_value("graphics", "vsync", vsync_enabled)
 	config.set_value("graphics", "distance", render_distance)
 	config.set_value("graphics", "shadows", shadow_quality)
+	config.set_value("graphics", "detail_distance", detail_distance)
 	config.set_value("loadout", "main", main_hand)
 	config.set_value("loadout", "off", off_hand)
+	config.set_value("match", "map", selected_map)
 	for action: String in ACTIONS:
 		config.set_value("controls", action, key_for(action))
 	if config.save(settings_path) != OK and is_instance_valid(notice):
@@ -180,11 +202,29 @@ func apply_graphics() -> void:
 	player.get_node("Camera3D").far = render_distance
 	var sun: DirectionalLight3D = $Sun
 	sun.shadow_enabled = shadow_quality > 0
-	sun.directional_shadow_max_distance = minf(render_distance, 35.0 if shadow_quality == 1 else 70.0)
+	var shadow_extension: float = 15.0 if shadow_quality < 2 else 30.0
+	sun.directional_shadow_max_distance = minf(render_distance, detail_distance + shadow_extension)
+	sun.directional_shadow_fade_start = minf(detail_distance / sun.directional_shadow_max_distance, 0.95)
 	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_ORTHOGONAL if shadow_quality < 2 else DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
 	RenderingServer.directional_shadow_atlas_set_size(2048 if shadow_quality == 2 else 1024, true)
 	get_viewport().msaa_3d = Viewport.MSAA_DISABLED
 	get_viewport().screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
+	_update_distance_detail()
+
+func _update_distance_detail() -> void:
+	detail_refresh_remaining = DETAIL_REFRESH_INTERVAL
+	var camera: Camera3D = get_viewport().get_camera_3d()
+	if not is_instance_valid(camera):
+		return
+	var eye: Vector3 = camera.global_position
+	var threshold: float = detail_distance * detail_distance
+	for actor: Node in get_tree().get_nodes_in_group("combat_actors"):
+		if actor is Dummy and not actor.defeated:
+			actor.set_distant_detail(eye.distance_squared_to(actor.global_position + Vector3.UP) > threshold)
+	for corpse: Node in get_tree().get_nodes_in_group("ragdolls"):
+		corpse.set_distant_detail(eye.distance_squared_to(corpse.focus_position()) > threshold)
+	if battlefield is Battlefield:
+		battlefield.update_vegetation_detail(eye, threshold)
 
 func _build_shell() -> void:
 	var layer := CanvasLayer.new()
@@ -230,7 +270,11 @@ func _build_shell() -> void:
 	loadout_menu.off_selected.connect(func(id: String) -> void:
 		off_hand = id
 		save_settings())
-	loadout_menu.start_requested.connect(start_game)
+	if is_instance_valid(battlefield):
+		loadout_menu.start_button.text = "Choose map  >"
+		loadout_menu.start_requested.connect(show_map_selection)
+	else:
+		loadout_menu.start_requested.connect(start_game)
 	loadout_menu.back_requested.connect(show_main_menu)
 func _clear(title: String, subtitle: String) -> void:
 	loadout_menu.hide()
@@ -271,7 +315,7 @@ func show_main_menu() -> void:
 	get_tree().paused = true
 	hud.hide()
 	overlay.show()
-	_clear("The proving ground", "Choose your weapons. Fight alongside the blue army." if battle_mode else "Choose your weapons. Face an enemy soldier.")
+	_clear("The proving ground", "Choose your weapons. First team to %d wins." % WIN_SCORE if is_instance_valid(battlefield) else "Choose your weapons. Face an enemy soldier.")
 	play_button = _button("Play", show_loadout)
 	_button("Controls", show_controls)
 	_button("Graphics", show_graphics)
@@ -300,12 +344,31 @@ func menu_back() -> void:
 	else:
 		show_main_menu()
 
-func _restore_time() -> void:
+func _build_respawn_prompt() -> void:
+	respawn_prompt = Label.new()
+	respawn_prompt.name = "RespawnPrompt"
+	respawn_prompt.text = "Left click to respawn"
+	kill_feed_layer.add_child(respawn_prompt)
+	respawn_prompt.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
+	respawn_prompt.offset_left = -200
+	respawn_prompt.offset_right = 200
+	respawn_prompt.offset_top = -85
+	respawn_prompt.offset_bottom = -38
+	respawn_prompt.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	respawn_prompt.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	respawn_prompt.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	respawn_prompt.add_theme_font_size_override("font_size", 23)
+	respawn_prompt.add_theme_color_override("font_outline_color", Color(0.03, 0.05, 0.07, 0.95))
+	respawn_prompt.add_theme_constant_override("outline_size", 6)
+	respawn_prompt.hide()
+
+func _restore_time(keep_death_camera: bool = false) -> void:
 	Engine.time_scale = 1.0
 	death_real_remaining = 0
+	respawn_prompt.hide()
 	player.death_closeup = false
 	if is_instance_valid(death_replay):
-		death_replay.close()
+		death_replay.close(keep_death_camera)
 		remove_child(death_replay)
 		death_replay.queue_free()
 		death_replay = null
@@ -328,7 +391,7 @@ func _respawn_enemy() -> void:
 	enemy.reset_for_match()
 
 func respawn_player() -> void:
-	if player.is_alive or not game_started:
+	if player.is_alive or not game_started or screen != "dead" or death_real_remaining > 0:
 		return
 	damage_indicator.clear()
 	_restore_time()
@@ -359,6 +422,8 @@ func reset_round() -> void:
 		item.get_parent().remove_child(item)
 		item.queue_free()
 	respawn_timers.clear()
+	if is_instance_valid(battlefield) and active_map == "castle":
+		battlefield.reset_supplies()
 	team_scores = [0, 0]
 	_update_scoreboard()
 	if not soldiers.is_empty():
@@ -385,15 +450,20 @@ func suicide() -> void:
 	player.die()
 
 func _on_death_started(attacker: Node) -> void:
+	if not game_started:
+		return
 	_report_kill(player)
 	_score_defeat(player, attacker)
+	if not game_started:
+		return
 	screen = "dying"
 	hud.hide()
 	overlay.hide()
 	get_tree().paused = false
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
-	# A held attack cannot become a respawn. Require release then a fresh press.
+	# Require a fresh press after the cinematic, including if the button was held.
 	respawn_click_ready = not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
+	respawn_prompt.hide()
 	death_real_remaining = 1.2
 	if not player.death_record.is_empty():
 		death_replay = DeathReplay.new()
@@ -402,9 +472,9 @@ func _on_death_started(attacker: Node) -> void:
 	Engine.time_scale = 0.2
 
 func show_death_menu() -> void:
-	# Kept for the existing signal API, deliberately no blocking menu or pause.
 	if screen == "dying" and death_real_remaining <= 0:
 		screen = "dead"
+		respawn_prompt.show()
 
 func show_loadout() -> void:
 	screen = "loadout"
@@ -416,8 +486,35 @@ func show_loadout() -> void:
 	menu_center.hide()
 	loadout_menu.present(main_hand, off_hand)
 
+func show_map_selection() -> void:
+	screen = "map_select"
+	_clear("Choose a map", "Pick the battlefield for this match.")
+	var group := ButtonGroup.new()
+	var current_choice: Button
+	for id: String in MAPS:
+		var card := Button.new()
+		card.text = "%s\n%s" % MAPS[id]
+		card.custom_minimum_size.y = 74
+		card.toggle_mode = true
+		card.button_group = group
+		content.add_child(card)
+		card.pressed.connect(func() -> void: selected_map = id)
+		if id == selected_map:
+			card.set_pressed_no_signal(true)
+			current_choice = card
+	_button("Start game", func() -> void:
+		save_settings()
+		start_game())
+	_button("Back", show_loadout)
+	if is_instance_valid(current_choice):
+		current_choice.grab_focus()
+
 func start_game() -> void:
 	if not game_started:
+		if is_instance_valid(battlefield):
+			_load_battlefield(selected_map)
+			if battlefield is Castle:
+				battlefield.randomize_wall_posts()
 		reset_round()
 		player.equip(main_hand, off_hand)
 		match_number += 1
@@ -430,6 +527,7 @@ func start_game() -> void:
 	hud.show()
 	get_tree().paused = false
 	player.set_controls_active(true)
+	_update_distance_detail()
 
 func _on_hit() -> void:
 	hit_timer = 0.35 if player.last_hit_critical else 0.2
@@ -440,8 +538,11 @@ func _on_hit() -> void:
 func _process(delta: float) -> void:
 	kill_feed_layer.visible = game_started and screen in ["game", "dying", "dead"]
 	if game_started and not get_tree().paused:
-		_tick_battle_respawns(delta / maxf(Engine.time_scale, 0.001))
 		var real_delta: float = delta / maxf(Engine.time_scale, 0.001)
+		_tick_battle_respawns(real_delta)
+		detail_refresh_remaining -= real_delta
+		if detail_refresh_remaining <= 0.0:
+			_update_distance_detail()
 		if enemy_respawn_remaining >= 0:
 			enemy_respawn_remaining -= real_delta
 			if enemy_respawn_remaining <= 0:
@@ -452,8 +553,8 @@ func _process(delta: float) -> void:
 				death_replay.advance(real_delta)
 			death_real_remaining = maxf(0, death_real_remaining - real_delta)
 			if death_real_remaining <= 0:
-				_restore_time()
-				screen = "dead"
+				_restore_time(true)
+				show_death_menu()
 	if screen != "game":
 		return
 	hit_timer = maxf(0, hit_timer - delta)
@@ -515,10 +616,10 @@ func show_graphics() -> void:
 		apply_graphics()
 		save_settings())
 	content.add_child(vsync)
-	distance_value = _label("Render distance: %d m" % render_distance)
+	var distance_value: Label = _label("Render distance: %d m" % render_distance)
 	var distance := HSlider.new()
 	distance.min_value = 50
-	distance.max_value = 300
+	distance.max_value = 100
 	distance.step = 10
 	distance.value = render_distance
 	distance.custom_minimum_size.y = 30
@@ -528,6 +629,20 @@ func show_graphics() -> void:
 		apply_graphics()
 		save_settings())
 	content.add_child(distance)
+	var detail_value: Label = _label("Full detail distance: %d m" % detail_distance)
+	var detail_slider := HSlider.new()
+	detail_slider.name = "DetailDistance"
+	detail_slider.min_value = DETAIL_DISTANCE_MIN
+	detail_slider.max_value = DETAIL_DISTANCE_MAX
+	detail_slider.step = 5
+	detail_slider.value = detail_distance
+	detail_slider.custom_minimum_size.y = 30
+	detail_slider.value_changed.connect(func(value: float) -> void:
+		detail_distance = value
+		detail_value.text = "Full detail distance: %d m" % value
+		apply_graphics()
+		save_settings())
+	content.add_child(detail_slider)
 	_label("Shadows")
 	var shadows := OptionButton.new()
 	shadows.custom_minimum_size.y = 42
@@ -540,10 +655,11 @@ func show_graphics() -> void:
 		apply_graphics()
 		save_settings())
 	content.add_child(shadows)
-	notice = _label("Default: 100 m, low shadows. Frame limit: 60 FPS.", 16, Color("a7bbc6"))
+	notice = _label("Default: 20 m full detail. Frame limit: 60 FPS.", 16, Color("a7bbc6"))
 	_button("Reset graphics", func() -> void:
 		vsync_enabled = true
 		render_distance = 100
+		detail_distance = DEFAULT_DETAIL_DISTANCE
 		shadow_quality = 1
 		apply_graphics()
 		save_settings()
@@ -555,8 +671,11 @@ func _input(event: InputEvent) -> void:
 		get_viewport().set_input_as_handled()
 		if not event.pressed:
 			respawn_click_ready = true
-		elif respawn_click_ready:
-			respawn_player()
+		else:
+			var can_respawn: bool = screen == "dead" and respawn_click_ready
+			respawn_click_ready = false
+			if can_respawn:
+				respawn_player()
 		return
 	if not event is InputEventKey or not event.pressed or event.echo:
 		return
@@ -575,15 +694,15 @@ func _input(event: InputEvent) -> void:
 		show_controls()
 	elif event.keycode == KEY_ESCAPE:
 		get_viewport().set_input_as_handled()
-		if screen in ["dying", "dead"]:
+		if screen in ["dying", "dead", "result"]:
 			end_match()
 			return
 		if screen == "game":
 			show_pause_menu()
 		elif screen == "pause":
 			start_game()
-		elif screen == "dead":
-			end_match()
+		elif screen == "map_select":
+			show_loadout()
 		elif screen != "main":
 			menu_back()
 
@@ -594,11 +713,58 @@ func _notification(what: int) -> void:
 func _exit_tree() -> void:
 	Engine.time_scale = 1.0
 
+func _load_battlefield(id: String) -> void:
+	if id == active_map and is_instance_valid(battlefield):
+		return
+	if is_instance_valid(battlefield):
+		remove_child(battlefield)
+		battlefield.queue_free()
+	active_map = id if MAPS.has(id) else "grassland"
+	battlefield = Castle.new() if active_map == "castle" else Battlefield.new()
+	battlefield.name = "Battlefield"
+	add_child(battlefield)
+	battlefield.build()
+	var mountain_map: bool = active_map == "castle"
+	get_viewport().use_occlusion_culling = mountain_map
+	$Ground.visible = not mountain_map
+	$Ground.collision_layer = 0 if mountain_map else 1
+	player.fall_limit = battlefield.FALL_LIMIT if mountain_map else -20.0
+	if mountain_map:
+		battlefield.guards = soldiers
+	for soldier: Node in soldiers:
+		soldier.spawn_transform = battlefield.get_spawn_transform(soldier.team_id, soldier.slot)
+		soldier.navigation_map = battlefield if active_map == "castle" else null
+
 func _place_player() -> void:
 	if is_instance_valid(battlefield):
 		player.transform = Combat.free_spawn(player, battlefield.get_spawn_transform(player.team_id, 0))
 	else:
 		player.position = player.SPAWN_POSITION
+	player.last_gait_yaw = player.rotation.y
+	player.fall_tracker.reset(player.global_position.y)
+
+func _build_arrow_count() -> void:
+	arrow_count = Label.new()
+	arrow_count.name = "ArrowCount"
+	hud.add_child(arrow_count)
+	arrow_count.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_RIGHT)
+	arrow_count.offset_left = -248
+	arrow_count.offset_right = -24
+	arrow_count.offset_top = -58
+	arrow_count.offset_bottom = -20
+	arrow_count.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	arrow_count.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	arrow_count.add_theme_font_size_override("font_size", 23)
+	arrow_count.add_theme_color_override("font_outline_color", Color(0.04, 0.05, 0.07))
+	arrow_count.add_theme_constant_override("outline_size", 6)
+	player.arrows_changed.connect(_update_arrow_count)
+	player.equipment_changed.connect(_update_arrow_count)
+	_update_arrow_count()
+
+func _update_arrow_count() -> void:
+	arrow_count.visible = player.bow_active()
+	arrow_count.text = "Arrows  %d / %d" % [player.arrows_left, Combat.ARROW_CAPACITY]
+	arrow_count.modulate = Color("ffba84") if player.arrows_left == 0 else Color.WHITE
 
 func _build_scoreboard() -> void:
 	score_label = Label.new()
@@ -630,12 +796,35 @@ func _score_defeat(victim: Node, attacker: Node) -> void:
 		return
 	team_scores[team] += 1
 	_update_scoreboard()
+	if team_scores[team] >= WIN_SCORE:
+		_finish_match(team)
+
+func _finish_match(winner: int) -> void:
+	game_started = false
+	screen = "result"
+	respawn_click_ready = false
+	respawn_timers.clear()
+	_restore_time()
+	player.set_controls_active(false)
+	get_tree().paused = true
+	hud.hide()
+	kill_feed_layer.hide()
+	overlay.show()
+	var title: String = "Blue wins" if winner == 0 else "Red wins"
+	_clear(title, "Final score")
+	_label("Blue %d   |   %d Red" % team_scores, 25)
+	var replay_button: Button = _button("Play again", start_game)
+	_button("Main menu", end_match)
+	replay_button.grab_focus()
 
 func _on_soldier_defeated(attacker: Node, soldier: Node) -> void:
+	if not game_started:
+		return
 	_report_kill(soldier)
-	_score_defeat(soldier, attacker)
 	battle_deaths += 1
-	respawn_timers[soldier] = 2.0
+	_score_defeat(soldier, attacker)
+	if game_started:
+		respawn_timers[soldier] = 2.0
 
 func _tick_battle_respawns(real_delta: float) -> void:
 	for soldier: Node in respawn_timers.keys():

@@ -1,6 +1,7 @@
 extends Node3D
 
 const Visuals = preload("res://scripts/visuals.gd")
+const Quiver = preload("res://scripts/quiver.gd")
 const PATHS: Array[NodePath] = [
 	^"Upper", ^"Upper/Helmet", ^"LeftLeg", ^"LeftLeg/Knee", ^"RightLeg", ^"RightLeg/Knee",
 	^"Upper/LeftArm/Sleeve", ^"Upper/LeftArm/Pauldron", ^"Upper/LeftArm/Elbow",
@@ -15,6 +16,8 @@ var left_prop: Node3D
 var right_prop: Node3D
 var left_kind: String = ""
 var right_kind: String = ""
+var quiver: Node3D
+var refill_bundle: Node3D
 
 static func capture(actor: Node) -> Dictionary:
 	var player: bool = actor.has_method("bow_active")
@@ -29,13 +32,18 @@ static func capture(actor: Node) -> Dictionary:
 	var bow_draw: float = 0.0
 	var arrow_ready: bool = false
 	var color := Color("ce3543")
+	var quiver_pose: Dictionary = {}
+	var carried: Node3D = source.get_node_or_null("Upper/Quiver")
+	if is_instance_valid(carried) and carried.visible:
+		var refill: Node3D = source.get_node_or_null("Upper/RefillArrows")
+		quiver_pose = {"transform": carried.transform, "amount": actor.arrows_left, "refill": refill.transform if refill.visible else null}
 	if player:
 		color = Color("2455d8")
 		if actor.body_knife.visible:
 			main = "throwing_knife"
 		elif actor.main_hand != "fists" and source.get_node("Upper/RightArm/Hand").visible:
 			main = actor.main_hand
-		if actor.active_slot == 2 and not actor.off_dropped:
+		if actor.active_slot == 2 and not actor.off_dropped and actor.body_bow.visible:
 			off = actor.off_hand
 			if off == "bow":
 				bow_draw = actor.bow_visual_draw()
@@ -45,20 +53,29 @@ static func capture(actor: Node) -> Dictionary:
 			color = Color("277cce")
 		if actor.get("role") == "archer":
 			off = "bow"
-			bow_draw = 1.0
-			arrow_ready = true
+			var bow: Node3D = actor.bow
+			if is_instance_valid(bow):
+				arrow_ready = bow.get_node("NockedArrow").visible
+				bow_draw = smoothstep(0.4, 1.2, actor.bow_elapsed)
+				if not bow.visible:
+					off = ""
 		else:
 			main = str(actor.get("weapon")) if actor.get("weapon") != null else "longsword"
 			off = "shield" if actor.get("has_shield") == true else ""
 	return {
 		"frame": Engine.get_physics_frames(), "body": source.global_transform,
 		"joints": transforms, "color": color, "main": main, "off": off,
-		"draw": bow_draw, "arrow": arrow_ready,
+		"draw": bow_draw, "arrow": arrow_ready, "quiver": quiver_pose,
 	}
 
 func build(pose: Dictionary) -> void:
 	model = Visuals.humanoid(pose.color)
 	add_child(model)
+	var upper: Node3D = model.get_node("Upper")
+	quiver = Quiver.new()
+	upper.add_child(quiver)
+	refill_bundle = Quiver.arrow_bundle()
+	upper.add_child(refill_bundle)
 	for path: NodePath in PATHS:
 		joints.append(model.get_node(path))
 	apply(pose, pose, 0.0)
@@ -70,6 +87,17 @@ func apply(from: Dictionary, to: Dictionary, weight: float) -> void:
 	for index: int in joints.size():
 		joints[index].transform = (a[index] as Transform3D).interpolate_with(b[index], weight)
 	var gear: Dictionary = from if weight < 0.5 else to
+	var pack: Dictionary = gear.quiver
+	quiver.visible = not pack.is_empty()
+	refill_bundle.hide()
+	if quiver.visible:
+		var first: Transform3D = from.quiver.get("transform", pack.transform)
+		var last: Transform3D = to.quiver.get("transform", pack.transform)
+		quiver.transform = first.interpolate_with(last, weight)
+		quiver.set_amount(pack.amount)
+		if pack.refill != null:
+			refill_bundle.transform = pack.refill
+			refill_bundle.show()
 	if left_kind != gear.off:
 		left_kind = gear.off
 		left_prop = _replace_prop(left_prop, model.get_node("Upper/LeftArm/Hand"), left_kind)

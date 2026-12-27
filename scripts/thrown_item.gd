@@ -35,7 +35,7 @@ func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_PAUSABLE
 	add_to_group("thrown_items")
 	collision_layer = 8
-	collision_mask = 7
+	collision_mask = 3
 	continuous_cd = true
 	contact_monitor = true
 	max_contacts_reported = 4
@@ -57,10 +57,10 @@ func _ready() -> void:
 		collision.rotation.x = PI / 2
 	else:
 		var shape := BoxShape3D.new()
-		var length: float = 2.95 if kind == "spear" else (0.76 if kind == "dagger" else 1.35)
+		var length: float = 2.95 if kind == "spear" else (0.86 if kind == "dagger" else 1.35)
 		shape.size = Vector3(0.13 if kind != "mace" else 0.35, 0.13 if kind != "mace" else 0.35, length)
 		collision.shape = shape
-		collision.position.z = -0.825 if kind == "spear" else -0.4
+		collision.position.z = -0.825 if kind == "spear" else (-0.29 if kind == "dagger" else -0.4)
 	add_child(collision)
 	if is_instance_valid(shooter):
 		add_collision_exception_with(shooter)

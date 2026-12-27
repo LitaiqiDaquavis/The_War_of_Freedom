@@ -1,5 +1,8 @@
 extends Node3D
 
+const CorpsePickup = preload("res://scripts/corpse_pickup.gd")
+const Visuals = preload("res://scripts/visuals.gd")
+
 # A death-only, eleven-body ragdoll. Visual bindings retain the current pose
 # and equipment, while native rigid bodies and limited joints solve the fall.
 const CORPSE_LIFETIME: float = 20.0
@@ -9,8 +12,12 @@ var bodies: Dictionary = {}
 var bindings: Array[Dictionary] = []
 var model: Node3D
 var settled: bool = false
+var distant_detail: bool = false
 var elapsed: float = 0
 var quiet_time: float = 0
+var waiting_for_replay_hit: bool = false
+var initial_velocity: Vector3
+var initial_impact: Vector3
 
 func build(source: Node3D, inherited_velocity: Vector3, impact: Vector3 = Vector3.ZERO) -> void:
 	process_mode = Node.PROCESS_MODE_PAUSABLE
@@ -20,8 +27,7 @@ func build(source: Node3D, inherited_velocity: Vector3, impact: Vector3 = Vector
 	add_child(model)
 	model.global_transform = source.global_transform
 	model.show()
-	for geometry: Node in model.find_children("*", "GeometryInstance3D", true, false):
-		geometry.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	Visuals.set_humanoid_detail(model, false)
 	var upper: Node3D = model.get_node("Upper")
 	var pelvis: RigidBody3D = _box_body("Pelvis", model.to_global(Vector3(0, 0.84, 0)), model.global_basis, Vector3(0.36, 0.23, 0.26), 9)
 	var torso: RigidBody3D = _box_body("Torso", upper.to_global(Vector3(0, 0.28, 0)), upper.global_basis, Vector3(0.47, 0.5, 0.3), 18)
@@ -53,6 +59,7 @@ func build(source: Node3D, inherited_velocity: Vector3, impact: Vector3 = Vector
 			_bind(arm.get_node(part), upper_arm)
 		for part: String in ["Bracer", "Palm", "Hand"]:
 			_bind(arm.get_node(part), forearm)
+		_register_held_gear(arm.get_node("Hand"))
 		if arm.has_node("BodyBow"):
 			_bind(arm.get_node("BodyBow"), forearm)
 		_cone(torso, upper_arm, shoulder_position, 1.0, 0.6)
@@ -60,29 +67,67 @@ func build(source: Node3D, inherited_velocity: Vector3, impact: Vector3 = Vector
 		if bend_axis.length_squared() < 0.01:
 			bend_axis = model.global_basis.x
 		_hinge(upper_arm, forearm, elbow_position, bend_axis, -0.65, 0.85)
-	# Disable intra-ragdoll collisions; joints constrain anatomy without initial
-	# armor overlap generating explosive impulses. Terrain and other corpses collide.
+	# Limbs collide with terrain. Bodies share a query layer for arrows and
+	# loot, but piles of interlocked joints never push on one another.
+	initial_velocity = inherited_velocity.limit_length(15.0)
 	var fall := Vector3(impact.x, 0, impact.z).normalized()
 	if fall.is_zero_approx():
 		fall = source.global_basis.z
-	for body: RigidBody3D in bodies.values():
-		for other: RigidBody3D in bodies.values():
-			if body != other:
-				body.add_collision_exception_with(other)
-		body.linear_velocity = inherited_velocity + fall * 0.15
-	torso.apply_central_impulse(fall * 5)
-	torso.apply_torque_impulse(Vector3.UP.cross(fall) * 1.25 + fall * 0.12)
+	initial_impact = fall
+	_start_fall()
+	get_tree().call_group("embedded_arrows", "transfer_to_corpse", source, model)
 	source.hide()
+
+func set_distant_detail(distant: bool) -> void:
+	if distant_detail == distant:
+		return
+	distant_detail = distant
+	Visuals.set_humanoid_detail(model, distant)
+
+func _start_fall() -> void:
+	for body: RigidBody3D in bodies.values():
+		body.linear_velocity = initial_velocity + initial_impact * 0.15
+	var torso: RigidBody3D = bodies["Torso"]
+	torso.apply_central_impulse(initial_impact * 5)
+	torso.apply_torque_impulse(Vector3.UP.cross(initial_impact) * 1.25 + initial_impact * 0.12)
+
+func wait_for_replay_hit() -> void:
+	waiting_for_replay_hit = true
+	for body: RigidBody3D in bodies.values():
+		body.freeze = true
+		body.collision_layer = 0
+		body.collision_mask = 0
+	model.hide()
+
+func reveal_replay_hit() -> void:
+	if not waiting_for_replay_hit:
+		return
+	waiting_for_replay_hit = false
+	for body: RigidBody3D in bodies.values():
+		body.freeze = false
+		body.collision_layer = 4
+		body.collision_mask = 1
+	_start_fall()
+	model.show()
+
+func _register_held_gear(hand: Node3D) -> void:
+	for child: Node in hand.get_children():
+		if not child is Node3D or not child.is_visible_in_tree():
+			continue
+		var kind: String = str(child.get_meta("weapon_kind", ""))
+		if kind not in CorpsePickup.KINDS:
+			continue
+		var pickup := CorpsePickup.new()
+		pickup.name = "HeldLoot"
+		hand.add_child(pickup, true)
+		pickup.setup(self, child, kind)
 
 func _body(id: String, transform: Transform3D, shape: Shape3D, mass: float) -> RigidBody3D:
 	var body := RigidBody3D.new()
 	body.name = id
 	body.mass = mass
 	body.collision_layer = 4
-	body.collision_mask = 13 # terrain + corpses + thrown items; never enemy layer 2
-	# Explicit exceptions also protect actor/corpse lifecycle transitions.
-	for actor: Node in get_tree().get_nodes_in_group("combat_actors"):
-		body.add_collision_exception_with(actor)
+	body.collision_mask = 1
 	body.contact_monitor = true
 	body.max_contacts_reported = 4
 	body.linear_damp = 0.8
@@ -98,6 +143,7 @@ func _body(id: String, transform: Transform3D, shape: Shape3D, mass: float) -> R
 	body.add_child(collision)
 	add_child(body)
 	body.global_transform = transform
+	body.add_to_group("corpse_parts")
 	bodies[id] = body
 	return body
 
@@ -110,7 +156,8 @@ func _limb_body(id: String, from: Vector3, to: Vector3, radius: float, mass: flo
 	var shape := CapsuleShape3D.new()
 	shape.radius = radius
 	shape.height = maxf(radius * 2.1, from.distance_to(to))
-	var basis := Basis(Quaternion(Vector3.UP, (to - from).normalized()))
+	var along: Vector3 = (to - from).normalized()
+	var basis := Basis(Quaternion(Vector3.UP, Vector3.UP if along.is_zero_approx() else along))
 	return _body(id, Transform3D(basis, (from + to) * 0.5), shape, mass)
 
 func _bind(visual: Node3D, body: RigidBody3D) -> void:
@@ -150,7 +197,7 @@ func _process(delta: float) -> void:
 		dispose()
 
 func _physics_process(delta: float) -> void:
-	if bodies.is_empty():
+	if bodies.is_empty() or waiting_for_replay_hit:
 		return
 	elapsed += delta
 	# Sleeping corpses still exist for the full lifetime and remain wakeable.
@@ -183,6 +230,8 @@ func freeze_corpse() -> void:
 		body.sleeping = true
 
 func dispose() -> void:
+	if is_queued_for_deletion():
+		return
 	for body: RigidBody3D in bodies.values():
 		body.collision_layer = 0
 		body.collision_mask = 0

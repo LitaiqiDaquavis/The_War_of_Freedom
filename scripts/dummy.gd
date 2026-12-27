@@ -7,7 +7,10 @@ const Ragdoll = preload("res://scripts/ragdoll.gd")
 const Combat = preload("res://scripts/combat.gd")
 const Poses = preload("res://scripts/weapon_poses.gd")
 const Timing = preload("res://scripts/attack_timing.gd")
+const FallTracker = preload("res://scripts/fall_tracker.gd")
+const ArrowContact = preload("res://scripts/arrow_contact.gd")
 var spawn_transform: Transform3D
+var fall_tracker := FallTracker.new()
 var lethal_source: Dictionary = {}
 var health: float = Combat.MAX_HEALTH
 var regen_elapsed: float = 0
@@ -21,6 +24,7 @@ var attack_pending: bool = false
 var attack_cooldown: float = 0.6
 var stagger_timer: float = 0
 var walk_phase: float = 0
+var last_gait_yaw: float = 0.0
 var strafe_timer: float = 0
 var strafe_side: float = 1
 var rng := RandomNumberGenerator.new()
@@ -35,6 +39,10 @@ var death_elapsed: float = 0
 var ragdoll: Node3D
 var last_melee_damage: float = 0
 var last_melee_critical: bool = false
+var last_impact: Vector3 = Vector3.ZERO
+var distant_detail: bool = false
+var animation_frame_offset: int = 0
+var animation_elapsed: float = 0.0
 
 func defeat(attacker: Node = null) -> void:
 	if defeated:
@@ -51,7 +59,8 @@ func defeat(attacker: Node = null) -> void:
 	upper.rotation = Vector3.ZERO
 	ragdoll = Ragdoll.new()
 	get_parent().add_child(ragdoll)
-	ragdoll.build(model, velocity * 0.35)
+	ragdoll.build(model, velocity * 0.35, last_impact)
+	ragdoll.set_distant_detail(distant_detail)
 	velocity = Vector3.ZERO
 	set_physics_process(true)
 	defeated_started.emit(attacker)
@@ -74,7 +83,11 @@ func _physics_process(delta: float) -> void:
 			if Timing.stage("longsword", attack_elapsed) == "done":
 				attack_elapsed = -1
 				attack_cooldown = 0
-		_animate_fighter(delta)
+		if not is_on_floor():
+			velocity.y -= 18 * delta
+		_move_with_fall_damage()
+		if not defeated:
+			_update_fighter_animation(delta)
 		return
 	stagger_timer = maxf(0, stagger_timer - delta)
 	attack_cooldown = maxf(0, attack_cooldown - delta)
@@ -110,10 +123,17 @@ func _physics_process(delta: float) -> void:
 				velocity += Vector3(-direction.z, 0, direction.x) * strafe_side * 0.75
 	if not is_on_floor():
 		velocity.y -= 18 * delta
-	move_and_slide()
-	_animate_fighter(delta)
+	_move_with_fall_damage()
+	if defeated:
+		return
+	_update_fighter_animation(delta)
 	if global_position.y < -20:
 		defeat()
+
+func _move_with_fall_damage() -> void:
+	var landing_damage: float = fall_tracker.move_and_measure(self)
+	if landing_damage > 0:
+		_receive_hit(landing_damage, global_position, Vector3.DOWN, 0.0, false)
 
 func _can_see_target() -> bool:
 	var query := PhysicsRayQueryParameters3D.create(global_position + Vector3.UP * 1.25, target.get_combat_aim_point(), 3, [get_rid()])
@@ -125,20 +145,41 @@ func _strike_target() -> bool:
 		return false
 	return Combat.sweep(self, get_combat_aim_point(), -global_basis.z, 2.1, Combat.MELEE, false, struck_ids) > 0
 
+func set_distant_detail(distant: bool) -> void:
+	if distant_detail == distant:
+		return
+	distant_detail = distant
+	Visuals.set_humanoid_detail(model, distant)
+
+func _update_fighter_animation(delta: float) -> void:
+	animation_elapsed += delta
+	# Stagger 20 Hz pose updates across the existing 60 Hz combat simulation.
+	if distant_detail and (Engine.get_physics_frames() + animation_frame_offset) % 3 != 0:
+		return
+	_animate_fighter(animation_elapsed)
+	animation_elapsed = 0.0
+
 func _animate_fighter(delta: float) -> void:
 	var speed: float = Vector2(velocity.x, velocity.z).length()
-	walk_phase += speed * delta * 2
+	var turn: float = angle_difference(last_gait_yaw, rotation.y)
+	last_gait_yaw = rotation.y
+	var pivot_speed: float = minf(2.4, absf(turn) * 0.65 / maxf(delta, 0.001))
+	walk_phase += maxf(speed * delta * 2, absf(turn) * 4.8)
 	for side: float in [-1.0, 1.0]:
 		var leg: Node3D = model.get_node("RightLeg" if side > 0 else "LeftLeg")
-		var step: float = sin(walk_phase) * side * minf(1, speed / 3)
+		var step: float = sin(walk_phase) * side * minf(1, maxf(speed, pivot_speed) / 3)
 		leg.rotation.x = step * 0.42
 		leg.get_node("Knee").rotation.x = maxf(0, -step) * 0.5
-	var pose: Dictionary = Poses.sample("longsword", Timing.pose_phase("longsword", maxf(0, attack_elapsed)), attack_elapsed >= 0)
-	Visuals.pose_arm(upper.get_node("RightArm"), pose.hand, pose.wrist, 1.0)
-	Visuals.pose_arm(upper.get_node("LeftArm"), Vector3(-0.36, 0.07, -0.14), Vector3.ZERO, -1.0)
+	var pose: Dictionary = Poses.sample("longsword", Timing.pose_phase("longsword", maxf(0, attack_elapsed)), attack_elapsed >= 0, false, 1, false, false, true)
+	Visuals.pose_weapon_arm(upper.get_node("RightArm"), pose.hand, pose.wrist, 1.0)
+	var left_grip: Vector3 = upper.to_local(upper.get_node("RightArm/Hand").to_global(Poses.support_grip("longsword")))
+	Visuals.pose_support_arm(upper.get_node("LeftArm"), left_grip, pose.wrist)
+	var look: Vector3 = target.get_combat_aim_point() - get_head_position() if Combat.alive(target) else -model.global_basis.z
+	Visuals.aim_head(model, look)
 
 func reset_for_match() -> void:
 	lethal_source.clear()
+	animation_elapsed = 0.0
 	if is_instance_valid(ragdoll):
 		ragdoll.dispose()
 		ragdoll = null
@@ -147,12 +188,15 @@ func reset_for_match() -> void:
 	hit_count = 0
 	last_melee_damage = 0
 	last_melee_critical = false
+	last_impact = Vector3.ZERO
 	active_bursts = 0
 	defeated = false
 	health = Combat.MAX_HEALTH
 	regen_elapsed = 0
 	struck_ids.clear()
 	transform = Combat.free_spawn(self, spawn_transform)
+	last_gait_yaw = rotation.y
+	fall_tracker.reset(global_position.y)
 	velocity = Vector3.ZERO
 	attack_elapsed = -1
 	attack_pending = false
@@ -190,6 +234,7 @@ func _ready() -> void:
 	collision.shape = shape
 	collision.position.y = 0.975
 	add_child(collision)
+	ArrowContact.add_broad_phase(self)
 	model = Visuals.humanoid(Color("d62b36"))
 	model.rotation.y = 0 if ai_enabled else PI
 	rotation.y = PI if ai_enabled else 0
@@ -214,6 +259,12 @@ func _update_health_label() -> void:
 	health_label.text = "TRAINING ENEMY\nInvulnerable" if invulnerable else "ENEMY SOLDIER\n%d / 100 HP" % health
 	health_label.modulate = Color.WHITE
 
+func projectile_model() -> Node3D:
+	return model
+
+func projectile_shield(_travel: Vector3) -> Node3D:
+	return null
+
 func get_head_position() -> Vector3:
 	return model.get_node("Upper/Helmet").global_position
 
@@ -236,7 +287,12 @@ func take_melee_hit(point: Vector3, direction: Vector3, damage: float, critical:
 		return false
 	last_melee_damage = damage
 	last_melee_critical = critical
-	return _receive_hit(damage, point, direction, 1.7 if critical else 1.0, true, attacker, source)
+	var hit_source: Dictionary = source if not source.is_empty() else Combat.damage_source(attacker)
+	var mace: bool = hit_source.get("weapon") == "mace"
+	var applied: bool = _receive_hit(damage, point, direction, 1.7 if critical else (1.35 if mace else 1.0), true, attacker, hit_source)
+	if applied and mace and not defeated:
+		stagger_timer = Combat.MACE_STAGGER
+	return applied
 
 func take_hit(point: Vector3, direction: Vector3, strength: float = 1.0, bleed: bool = true) -> bool:
 	return _receive_hit(Combat.MELEE, point, direction, strength, bleed)
@@ -265,6 +321,7 @@ func _receive_hit(damage: float, point: Vector3, direction: Vector3, strength: f
 		_blood(point, direction)
 	_update_health_label()
 	if health <= 0:
+		last_impact = direction
 		lethal_source = source.duplicate(true) if not source.is_empty() else Combat.damage_source(attacker)
 		defeat(attacker)
 	return true

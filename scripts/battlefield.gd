@@ -13,6 +13,7 @@ const SEED := 27112026
 
 var _built := false
 var _rng := RandomNumberGenerator.new()
+var vegetation_patches: Array[Dictionary] = []
 
 func build() -> void:
 	if _built:
@@ -21,11 +22,13 @@ func build() -> void:
 	_rng.seed = SEED
 	var grass_mesh := _make_grass_mesh()
 	var flower_mesh := _make_flower_mesh()
+	var distant_grass_mesh := _make_grass_mesh(2)
+	var distant_flower_mesh := _make_distant_flower_mesh()
 	for z in range(CHUNKS_PER_AXIS):
 		for x in range(CHUNKS_PER_AXIS):
 			var center := Vector3(-50.0 + x * CHUNK_SIZE, 0.0, -50.0 + z * CHUNK_SIZE)
-			_add_patch("Grass_%d_%d" % [x, z], center, grass_mesh, GRASS_COUNT / 36, false)
-			_add_patch("Flowers_%d_%d" % [x, z], center, flower_mesh, FLOWER_COUNT / 36, true)
+			_add_patch("Grass_%d_%d" % [x, z], center, grass_mesh, distant_grass_mesh, GRASS_COUNT / 36, false)
+			_add_patch("Flowers_%d_%d" % [x, z], center, flower_mesh, distant_flower_mesh, FLOWER_COUNT / 36, true)
 	_make_flag("BlueFlag", BLUE_FLAG, Color(0.045, 0.25, 0.92), 0.3)
 	_make_flag("RedFlag", RED_FLAG, Color(0.88, 0.055, 0.075), -0.5)
 
@@ -62,7 +65,7 @@ func _plant_material() -> StandardMaterial3D:
 	material.roughness = 0.96
 	return material
 
-func _add_patch(label: String, center: Vector3, mesh: ArrayMesh, count: int, flower: bool) -> void:
+func _add_patch(label: String, center: Vector3, mesh: ArrayMesh, distant_mesh: ArrayMesh, count: int, flower: bool) -> void:
 	var instances := MultiMesh.new()
 	instances.transform_format = MultiMesh.TRANSFORM_3D
 	instances.use_colors = true
@@ -92,6 +95,23 @@ func _add_patch(label: String, center: Vector3, mesh: ArrayMesh, count: int, flo
 	patch.custom_aabb = AABB(Vector3(-10.2, -0.05, -10.2), Vector3(20.4, 1.3, 20.4))
 	patch.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(patch)
+	var distant_count: int = ceili(count * (0.33 if flower else 0.40))
+	vegetation_patches.append({"node": patch, "near_mesh": mesh, "far_mesh": distant_mesh, "far_count": distant_count})
+
+func update_vegetation_detail(camera_position: Vector3, threshold_squared: float) -> void:
+	var local_eye: Vector3 = to_local(camera_position)
+	for detail: Dictionary in vegetation_patches:
+		var patch: MultiMeshInstance3D = detail.node
+		var point: Vector3 = local_eye - patch.position
+		var bounds: AABB = patch.custom_aabb
+		# Keep full detail for a patch if any part of it is within the range.
+		var closest: Vector3 = point.clamp(bounds.position, bounds.end)
+		var distant: bool = point.distance_squared_to(closest) > threshold_squared
+		var mesh: ArrayMesh = detail.far_mesh if distant else detail.near_mesh
+		var instances: MultiMesh = patch.multimesh
+		if instances.mesh != mesh:
+			instances.mesh = mesh
+			instances.visible_instance_count = detail.far_count if distant else -1
 
 func _triangle(surface: SurfaceTool, a: Vector3, b: Vector3, c: Vector3, color: Color) -> void:
 	var normal := (b - a).cross(c - a).normalized()
@@ -112,10 +132,10 @@ func _blade(surface: SurfaceTool, base: Vector3, tip: Vector3, width: float, ang
 	_triangle(surface, c, tip, a, color.darkened(0.13))
 	_triangle(surface, a, b, c, color.darkened(0.25))
 
-func _make_grass_mesh() -> ArrayMesh:
+func _make_grass_mesh(blade_count: int = 5) -> ArrayMesh:
 	var surface := SurfaceTool.new()
 	surface.begin(Mesh.PRIMITIVE_TRIANGLES)
-	for i in range(5):
+	for i in blade_count:
 		var angle := float(i) * 2.39996
 		var base := Vector3(cos(angle), 0.0, sin(angle)) * (0.045 + 0.012 * i)
 		var tip := base + Vector3(cos(angle) * 0.10, 0.22 + i * 0.035, sin(angle) * 0.10)
@@ -148,6 +168,16 @@ func _make_flower_mesh() -> ArrayMesh:
 		_petal(surface, head, Vector3(cos(angle), 0.10, sin(angle)) * 0.14)
 	# Golden raised heart, also a solid low-poly shape.
 	_blade(surface, head - Vector3.UP * 0.005, head + Vector3.UP * 0.06, 0.046, 0.0, Color(0.98, 0.66, 0.12))
+	surface.set_material(_plant_material())
+	return surface.commit()
+
+func _make_distant_flower_mesh() -> ArrayMesh:
+	var surface := SurfaceTool.new()
+	surface.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var head := Vector3(0.015, 0.55, 0.0)
+	_blade(surface, Vector3.ZERO, head, 0.016, 0.2, Color(0.22, 0.52, 0.17))
+	# A small solid head retains the color and outline of the flower at distance.
+	_blade(surface, head - Vector3.UP * 0.035, head + Vector3.UP * 0.08, 0.10, 1.2, Color(1.0, 0.95, 0.80))
 	surface.set_material(_plant_material())
 	return surface.commit()
 
